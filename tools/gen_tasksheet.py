@@ -469,7 +469,11 @@ def main():
     JST = timezone(timedelta(hours=9))
     stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M")
     note = (f"最終更新: {stamp} (JST)　／　対象月: {ym[:4]}年{int(ym[5:7])}月（データ反映 〜{asof:%m-%d}）"
-            f"　／　ランキング列=前月({pkey[:4]}-{pkey[4:]})ポイントで RISE卒業/1/2/3 を判定（RISE3は当月ダイヤ≥1が参加条件・未満は「RISE3参加前」）")
+            + (f"　／　ランキング列=前月({pkey[:4]}-{pkey[4:]})ポイントで DCL1/2/3/4 を判定"
+               "（300万/80万/20万pt。掲載は4リーグ共通で当月1ダイヤ以上・未満は「◯参加前」）"
+               if DCL else
+               f"　／　ランキング列=前月({pkey[:4]}-{pkey[4:]})ポイントで RISE卒業/1/2/3 を判定"
+               "（RISE3は当月ダイヤ≥1が参加条件・未満は「RISE3参加前」）"))
     width = len(HEADER)
     if ws.col_count < width:
         ws.add_cols(width - ws.col_count)
