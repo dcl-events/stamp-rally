@@ -337,6 +337,11 @@ def main():
         print(f"! 初配信日の書き出しに失敗: {_e}")
 
     ym = MONTH_OVERRIDE or target_month(cd_rows)
+    data_ym = target_month(cd_rows)          # いま読めているクリエイターデータの月
+    SAME_MONTH = (ym == data_ym)
+    if not SAME_MONTH:
+        print(f"⚠️ 対象月 {ym} に対してデータは {data_ym} ぶん＝当月の数値列（当月ダイヤ/バトル回数/"
+              "ダイヤ獲得割合/配信状況/参加日/参加時順位）は空欄にする。ランキング列（前月pt判定）だけ入れる。")
     asof = datetime.now(timezone.utc) - timedelta(days=2)   # backstage の実績反映は約2日遅れ
     elapsed = asof.day if asof.strftime("%Y-%m") == ym else 31
 
@@ -426,8 +431,12 @@ def main():
 
         _dia = num(c.get("ダイヤモンド", ""))
         _ppt = prev_pt.get(cid)
-        league = (classify_dcl(num_or_zero(_ppt), _dia) if DCL
-                  else classify(num_or_zero(_ppt), _dia))
+        if DCL:
+            # 当月データがまだ無い月（＝SAME_MONTHでない）は当月ダイヤが分からないので
+            # 「◯参加前」を付けず、前月ptで決まる所属だけを入れる。
+            league = classify_dcl(num_or_zero(_ppt), 1 if not SAME_MONTH else _dia)
+        else:
+            league = classify(num_or_zero(_ppt), _dia)
         tier_cnt[league] += 1
 
         lstate, lcode = live_state(cd.get(cid), ym, elapsed)
@@ -445,6 +454,11 @@ def main():
         #     ①はBackstageの「初回LIVE」等で人が確定した値、②マスターが直ったので優先、③は①②に無い人の最終保険。
         row["初配信日"] = manual_first.get(cid) or master_map.get(cid, {}).get("first", "") or firstbc.get(cid, "")
         row["配信状況"] = lstate
+        if not SAME_MONTH:
+            # 前月の数値を当月のシートに載せない（ユーザー指示 2026-12-02）。
+            # 所属＝前月ptで決まるので「ランキング」列だけ入れ、当月の実績欄は空のままにする。
+            for _k in ("当月ダイヤ", "バトル回数", "ダイヤ獲得割合", "配信状況"):
+                row[_k] = ""
         # 参加日/参加時順位はRISE3のデビュー組だけ（RISE1/2・RISE卒業・RISE3参加前は空欄）
         _rec = debut_r3.get(cid) if league == "RISE3" else None
         row["参加日"] = _rec["date"].replace("-", "/") if _rec else ""
