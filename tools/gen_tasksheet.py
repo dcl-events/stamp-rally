@@ -35,18 +35,29 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREDS = os.environ.get("SERVICE_ACCOUNT_FILE", "/Users/sukeaki.ito/Claude/pococha/service_account.json")
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SPREADSHEET_ID = "1A-WSX4mteR-E5kY8V82dTUqoTcD0GDLA0Uq0qiDTzh4"
-TASK_GID = 1676003252       # RISEチェックシート_Claude
+TASK_GID = 1676003252       # RISEチェックシート_Claude（〜2026-11）
+DCL_TASK_GID = 1018616652   # DCL LEAGUEチェックシート_Claude（2026-12〜）
 CREATOR_GID = 1208970074    # クリエイターデータ_Claude
 MASTER_GID = 1135233534     # 【管理】ライバー一覧マスター（Liny URL / 初配信日の取得元）
 PARTNER_GID = 1089474990    # 【管理】パートナー経由ライバー一覧（マスターに無い人のLiny URLを補う）
 RANK_DATA = "/Users/sukeaki.ito/Claude/event-rankings/data"
 GRACE_DAYS = 7   # 対象月の経過がこの日数以内なら「配信ゼロ」は判定待ち扱い（月初の誤検知防止）
 DRY = "--dry" in sys.argv
+# テスト用に対象月を上書きできる（既定はクリエイターデータのデータ期間から判定）
+MONTH_OVERRIDE = ""
+if "--month" in sys.argv:
+    MONTH_OVERRIDE = sys.argv[sys.argv.index("--month") + 1]
 
 # RISE リーグのしきい値（前月ポイント）。events.json の entry_min_prev_pt / milestone_pt と一致。
 RISE_GRAD = 4_000_000   # これ以上は RISE1 卒業
 RISE1_MIN = 2_000_000   # RISE1 エントリー（前月200万pt）
 RISE2_MIN = 200_000     # RISE2 エントリー（前月20万pt）／これ未満は RISE3
+
+# DCL LEAGUE（2026-12〜）のしきい値（前月ポイント）。event-rankings/tools/dcl_points.py と一致。
+DCL1_MIN = 3_000_000    # これ以上は DCL1（卒業は無い）
+DCL2_MIN = 800_000      # DCL2 エントリー
+DCL3_MIN = 200_000      # DCL3 エントリー／これ未満は DCL4
+DCL_FROM = "2026-12"    # この月からDCL LEAGUE
 
 IDENT = ["ライバー名", "クリエイターID", "クリエイターのユーザー名", "クリエイターマネージャー", "バックステージ"]
 # 初配信日は クリエイターのユーザー名(C) と クリエイターマネージャー の間＝D列
@@ -57,6 +68,14 @@ HEAD_B = ["配信状況", "参加日", "参加時順位"]   # 末尾（このス
 # event-rankings の日次（daily_rise/daily_beginner/daily_rise3）が data/debut_records.json に記録する。
 HEADER = HEAD_A + HUMAN_COLS + HEAD_B
 KEEP_COLS = HUMAN_COLS   # 部分更新で触らない（人が入力する）列
+
+
+def classify_dcl(pt, cur_dia):
+    """DCL LEAGUE（2026-12〜）の所属。所属は前月ptだけで決まり、掲載は当月1ダイヤ以上。
+    当月ダイヤが無い人は「DCL◯参加前」として分ける（ランキングに載らないため）。"""
+    lg = ("DCL1" if pt >= DCL1_MIN else "DCL2" if pt >= DCL2_MIN
+          else "DCL3" if pt >= DCL3_MIN else "DCL4")
+    return lg if cur_dia >= 1 else f"{lg}参加前"
 
 
 def classify(pt, cur_dia):
@@ -97,13 +116,13 @@ def apply_dm_validation(ws):
     ncf = 0
     for s in ws.spreadsheet.fetch_sheet_metadata(
             {"fields": "sheets(properties(sheetId),conditionalFormats)"})["sheets"]:
-        if s["properties"]["sheetId"] == TASK_GID:
+        if s["properties"]["sheetId"] == ws.id:
             ncf = len(s.get("conditionalFormats", []))
     reqs = [
         # 旧課題列などに残った検証を全列クリア → バトルDM可だけに再設定
-        {"setDataValidation": {"range": {"sheetId": TASK_GID, "startRowIndex": 2, "endRowIndex": nrows,
+        {"setDataValidation": {"range": {"sheetId": ws.id, "startRowIndex": 2, "endRowIndex": nrows,
                                          "startColumnIndex": 0, "endColumnIndex": len(HEADER)}}},
-        {"setDataValidation": {"range": {"sheetId": TASK_GID, "startRowIndex": 2, "endRowIndex": nrows,
+        {"setDataValidation": {"range": {"sheetId": ws.id, "startRowIndex": 2, "endRowIndex": nrows,
                                          "startColumnIndex": hfirst, "endColumnIndex": hfirst + 1},
                                "rule": {"condition": {"type": "ONE_OF_LIST",
                                                       "values": [{"userEnteredValue": "可"}, {"userEnteredValue": "—"}]},
@@ -111,7 +130,7 @@ def apply_dm_validation(ws):
     ]
     # 旧スタンプ課題列のブラックアウト条件付き書式を全削除
     for i in range(ncf - 1, -1, -1):
-        reqs.append({"deleteConditionalFormatRule": {"sheetId": TASK_GID, "index": i}})
+        reqs.append({"deleteConditionalFormatRule": {"sheetId": ws.id, "index": i}})
     ws.spreadsheet.batch_update({"requests": reqs})
     print(f"バトルDM可の検証を再整列＋旧課題列の検証/書式を一掃（条件付き書式 {ncf}件削除）")
 
@@ -185,6 +204,11 @@ def load_master_map(sh):
         return {}
     if len(mv) < 4:
         return {}
+    # 見出し行は本来3行目。元マスター（IMPORTRANGE元）で見出しごと並べ替えられると途中にずれる（2026-11-27 125行目）ので探す
+    hi = next((n for n, r in enumerate(mv) if any(c.strip() == "配信アプリID" for c in r) and any("Liny個別トーク" in c for c in r)), 2)
+    if hi != 2:
+        print(f"! マスターの見出し行が{hi + 1}行目にずれている（本来3行目）→ その行を見出しとして読む")
+        mv = mv[:2] + [mv[hi]] + mv[2:hi] + mv[hi + 1:]   # 見出しを3行目に寄せて、以降の処理（mv[3:]）はそのまま
     hdr = mv[2]
 
     def find(sub):
@@ -198,16 +222,41 @@ def load_master_map(sh):
     i_fid = find("友達ID")
     i_first = find("初配信日")
     if i_sid < 0:
-        print("! マスターに『配信アプリID』列が見つからない → Liny URL/初配信日は空で継続")
-        return {}
+        # マスタータブには見出し行が無い（1行目が空で2行目からデータ）。
+        # 以前はここで return {} していたため Liny URL が全行空になっていた（2026-11-27 発覚・0/241行）。
+        # 見出しが無いときは中身から列を割り出す。判定が一意なものだけ拾う:
+        #   ・配信アプリID列 = 19桁の数字（TikTokのクリエイターID）が入っている列
+        #   ・Liny URL列     = manager.liny.jp を含む列 / 友達ID列 = 6〜12桁の数字が最も多い列
+        # ※ 初配信日は日付らしき列が複数あり一意に決まらないので触らない（従来どおり空のまま）。
+        id_c, url_c, fid_c = {}, {}, {}
+        for r in mv:
+            for i, c in enumerate(r):
+                v = c.strip()
+                if not v:
+                    continue
+                if re.fullmatch(r"\d{19}", v):
+                    id_c[i] = id_c.get(i, 0) + 1
+                if "manager.liny.jp" in v:
+                    url_c[i] = url_c.get(i, 0) + 1
+                elif re.fullmatch(r"\d{6,12}", v):
+                    fid_c[i] = fid_c.get(i, 0) + 1
+        pick = lambda d: max(d, key=d.get) if d else -1
+        i_sid, i_url, i_fid, i_first = pick(id_c), pick(url_c), pick(fid_c), -1
+        if i_sid < 0:
+            print("! マスターから配信アプリID列を特定できない → Liny URL/初配信日は空で継続")
+            return {}
+        print(f"  マスターは見出し無し → 中身から推定（ID列={i_sid} URL列={i_url} 友達ID列={i_fid}）")
+        mv = [[""]] + mv   # 下の mv[3:] に合わせて1行ずらす（見出し行が無く2行目からデータのため）
     m = {}
     for r in mv[3:]:
         sid = r[i_sid].strip() if len(r) > i_sid else ""
         if not sid:
             continue
         url = r[i_url].strip() if (i_url >= 0 and len(r) > i_url) else ""
-        if not url and i_fid >= 0 and len(r) > i_fid and r[i_fid].strip():
-            url = f"https://manager.liny.jp/line/visual?show=detail&member={r[i_fid].strip()}"
+        fid = r[i_fid].strip() if (i_fid >= 0 and len(r) > i_fid) else ""
+        # 友達IDが数字のときだけURL生成。「未取得」等の自動反映プレースホルダはLiny未連携→空のまま
+        if not url and fid.isdigit():
+            url = f"https://manager.liny.jp/line/visual?show=detail&member={fid}"
         first = r[i_first].strip() if (i_first >= 0 and len(r) > i_first) else ""
         if first.startswith("#"):   # マスターU列は数式(自動反映)で#N/A等を返すことがある→持ち込まず空欄に
             first = ""
@@ -225,8 +274,9 @@ def load_master_map(sh):
             if not sid or m.get(sid, {}).get("liny"):
                 continue
             url = r[p_url].strip() if (p_url >= 0 and len(r) > p_url) else ""
-            if not url and p_fid >= 0 and len(r) > p_fid and r[p_fid].strip():
-                url = f"https://manager.liny.jp/line/visual?show=detail&member={r[p_fid].strip()}"
+            pfid = r[p_fid].strip() if (p_fid >= 0 and len(r) > p_fid) else ""
+            if not url and pfid.isdigit():   # 「未取得」等はLiny未連携→空のまま
+                url = f"https://manager.liny.jp/line/visual?show=detail&member={pfid}"
             if url:
                 m.setdefault(sid, {"liny": "", "first": ""})["liny"] = url
                 added += 1
@@ -247,8 +297,19 @@ def main():
 
     _, _, cd_rows = read_tab(sh, CREATOR_GID)
     cd = {r["クリエイターID"]: r for r in cd_rows if r.get("クリエイターID")}
-    ws, cur_header, existing_rows = read_tab(sh, TASK_GID)
+    ym_for_tab = MONTH_OVERRIDE or target_month(cd_rows)
+    DCL = ym_for_tab >= DCL_FROM
+    task_gid = DCL_TASK_GID if DCL else TASK_GID
+    print(f"対象月 {ym_for_tab} → " + ("DCL LEAGUEチェックシート_Claude" if DCL
+                                     else "RISEチェックシート_Claude") + f"（gid={task_gid}）")
+    ws, cur_header, existing_rows = read_tab(sh, task_gid)
     existing = {r.get("クリエイターID"): r for r in existing_rows if r.get("クリエイターID")}
+    if DCL and not existing:
+        # DCLタブの初回＝まだ空。名簿を作り直すのではなく旧RISEチェックシートから引き継ぐ
+        #（誰も落とさないため。人が入れた列もそのまま持ってくる）。
+        _, _, seed_rows = read_tab(sh, TASK_GID)
+        existing = {r.get("クリエイターID"): r for r in seed_rows if r.get("クリエイターID")}
+        print(f"DCLタブが空のため、RISEチェックシートから名簿を引き継ぎ: {len(existing)}名")
     master_map = load_master_map(sh)
     firstbc, fb_new = firstbcast.update()
     print(f"初配信日 再構成キャッシュ: {len(firstbc)}名（今回新規 {fb_new}）")
@@ -275,15 +336,19 @@ def main():
     except OSError as _e:
         print(f"! 初配信日の書き出しに失敗: {_e}")
 
-    ym = target_month(cd_rows)
+    ym = MONTH_OVERRIDE or target_month(cd_rows)
     asof = datetime.now(timezone.utc) - timedelta(days=2)   # backstage の実績反映は約2日遅れ
     elapsed = asof.day if asof.strftime("%Y-%m") == ym else 31
 
     # 前月ポイントで当月リーグを決める（RISE卒業/RISE1/RISE2/RISE3）。
     pkey = prev_ym_key(ym)
-    ppt_path = f"{RANK_DATA}/prev_month_points_{pkey}.json"
+    ppt_path = (f"{RANK_DATA}/prev_month_points_{pkey}_dcl.json" if DCL
+                else f"{RANK_DATA}/prev_month_points_{pkey}.json")
     try:
         prev_pt = json.load(open(ppt_path))
+        if DCL:                      # DCL版は {"livers":{cid:{"pt":…}}} 形式
+            prev_pt = {c: int((v or {}).get("pt") or 0)
+                       for c, v in (prev_pt.get("livers") or {}).items()}
     except Exception as e:
         prev_pt = {}
     if not prev_pt:
@@ -297,7 +362,9 @@ def main():
     #   ★呼び出し元ルーティンは daily_* の後に gen_tasksheet を回すこと（古い snapshot を読まないため）。
     snap_name = {}
     snap_ids = set()
-    for fn in ("rise_snapshot.json", "beginner_snapshot.json", "rise3_snapshot.json"):
+    snaps = (("dcl1_snapshot.json", "dcl2_snapshot.json", "dcl3_snapshot.json", "dcl4_snapshot.json")
+             if DCL else ("rise_snapshot.json", "beginner_snapshot.json", "rise3_snapshot.json"))
+    for fn in snaps:
         try:
             s = json.load(open(f"{RANK_DATA}/{fn}"))
         except Exception as e:
@@ -317,11 +384,11 @@ def main():
         import debut as debut_mod
         # 記載するのは「ランキングに参加した月にD列の初配信日がある人」だけ（2026-11-10 ユーザー指示）。
         # それ以前に初配信した復帰組は空欄のまま。記録自体は全員ぶん残る（月を跨いでも保持）。
-        _all = (debut_mod.load().get("leagues") or {}).get("rise3") or {}
+        _all = (debut_mod.load().get("leagues") or {}).get("dcl4" if DCL else "rise3") or {}
         _fb = debut_mod.load_first_broadcast()
         debut_r3 = {cid: rec for cid, rec in _all.items()
                     if debut_mod.is_month_debut(cid, rec, _fb)}
-        print(f"参加日記録(RISE3): 記録 {len(_all)}名 → 参加月に初配信した人 {len(debut_r3)}名を記載")
+        print(f"参加日記録({'DCL4' if DCL else 'RISE3'}): 記録 {len(_all)}名 → 参加月に初配信した人 {len(debut_r3)}名を記載")
         # 参加日が初配信日より前＝あり得ない並び（初配信日のデータ不整合）。出たら名前を出して気づけるようにする。
         _bad = [f'{rec.get("name","")}(初配信{_fb[cid]}/参加{rec.get("date")})'
                 for cid, rec in _all.items()
@@ -335,8 +402,16 @@ def main():
     if new_from_snap:
         print(f"RISEランキングからの新規取り込み: {len(new_from_snap)}名")
 
-    # 名簿＝既存行（温存・誰も削除しない）＋ 当月RISEランキングに載った新規。
-    all_ids = set(existing) | snap_ids
+    # 手動追加名簿（ランキング未掲載でも載せたい人＝11月配信ありの対象外など）。cidの配列。
+    try:
+        roster_extra = set(json.load(open(os.path.join(ROOT, "data", "roster_extra.json"), encoding="utf-8")))
+    except (ValueError, OSError):
+        roster_extra = set()
+    if roster_extra:
+        print(f"手動追加名簿(roster_extra): {len(roster_extra)}名")
+
+    # 名簿＝既存行（温存・誰も削除しない）＋ 当月RISEランキングに載った新規 ＋ 手動追加。
+    all_ids = set(existing) | snap_ids | roster_extra
     out = []
     from collections import Counter
     tier_cnt = Counter()
@@ -350,7 +425,9 @@ def main():
         bs = c.get("バックステージ") or prev.get("バックステージ", "")
 
         _dia = num(c.get("ダイヤモンド", ""))
-        league = classify(num_or_zero(prev_pt.get(cid)), _dia)
+        _ppt = prev_pt.get(cid)
+        league = (classify_dcl(num_or_zero(_ppt), _dia) if DCL
+                  else classify(num_or_zero(_ppt), _dia))
         tier_cnt[league] += 1
 
         lstate, lcode = live_state(cd.get(cid), ym, elapsed)
